@@ -1,130 +1,215 @@
-#include "ps3_pad.h"
-#include "ps3_stick.h"
+#include "runner_gamepad.h"
+#include "utils.h"
+
+#include <stdlib.h>
 #include <string.h>
+#include "math_compat.h"
 
-void PS3Pad_init(PS3PadState* pad) {
-    memset(pad,0,sizeof(*pad));pad->port=-1;
-}
-static void disconnect(PS3PadState* pad) {
-    pad->port=-1;pad->valid=false;pad->suppressConfirm=false;
-    memset(&pad->data,0,sizeof(pad->data));memset(pad->stickHeld,0,sizeof(pad->stickHeld));
-}
-void PS3Pad_poll(PS3PadState* pad) {
-    padInfo info={0};int32_t result=ioPadGetInfo(&info);
-    if (pad->recoveryDelay) --pad->recoveryDelay;
-    if (result==(int32_t)PAD_ERROR_NOT_INITIALIZED) {
-        disconnect(pad);
-        if (!pad->recoveryDelay) {
-            pad->recoveryDelay=60;
-            int32_t init=ioPadInit(7);
-            if (init==0 || init==(int32_t)PAD_ERROR_ALREADY_INITIALIZED) result=ioPadGetInfo(&info);
-        }
-    }
-    if (result!=0) {pad->error=result;return;}
-    pad->error=0;pad->recoveryDelay=0;
-    // Retain the controller used in the picker while it remains connected.
-    // A spare controller connecting to a lower slot must not steal control.
-    int port=pad->port;
-    if (port<0 || !(info.status[port]&1)) {
-        port=-1;
-        for (int i=0;i<7;++i) if (info.status[i]&1) {port=i;break;}
-    }
-    if (port!=pad->port) {disconnect(pad);pad->port=port;}
-    if (port<0) return;
-    padData data={0};result=ioPadGetData((uint32_t)port,&data);
-    if (result!=0) {pad->error=result;return;}
-    // Empty samples and transient failures must preserve the last valid data.
-    if (data.len>PAD_BUTTON_OFFSET_DIGITAL2) {
-        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_X) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_X]=128;
-        if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y]=128;
-        pad->data=data;pad->valid=true;
-    }
-}
-void PS3Pad_beginGameplay(PS3PadState* pad) {
-    memset(pad->previousKeys,0,sizeof(pad->previousKeys));memset(pad->stickHeld,0,sizeof(pad->stickHeld));
-    // Consume only the launch press, never wait for every stick/button to be
-    // neutral. Movement and the other buttons work immediately after loading.
-    pad->suppressConfirm=pad->valid && (pad->data.button[PAD_BUTTON_OFFSET_DIGITAL2]&PAD_CTRL_CROSS)!=0;
-}
-void PS3Pad_updateKeyboard(PS3PadState* pad,RunnerKeyboardState* keyboard) {
-    bool keys[GML_KEY_COUNT]={0};
-    if (pad->valid) {
-        unsigned d1=pad->data.button[PAD_BUTTON_OFFSET_DIGITAL1],d2=pad->data.button[PAD_BUTTON_OFFSET_DIGITAL2];
-        if (!(d2&PAD_CTRL_CROSS)) pad->suppressConfirm=false;
-        keys[VK_UP]=(d1&PAD_CTRL_UP)!=0;keys[VK_DOWN]=(d1&PAD_CTRL_DOWN)!=0;
-        keys[VK_LEFT]=(d1&PAD_CTRL_LEFT)!=0;keys[VK_RIGHT]=(d1&PAD_CTRL_RIGHT)!=0;
-        keys['Z']=(d2&PAD_CTRL_CROSS)!=0 && !pad->suppressConfirm;
-        keys['X']=(d2&(PAD_CTRL_CIRCLE|PAD_CTRL_SQUARE))!=0;
-        keys['C']=(d2&PAD_CTRL_TRIANGLE)!=0;
-        keys[VK_PAGEDOWN]=(d2&PAD_CTRL_L1)!=0;keys[VK_PAGEUP]=(d2&PAD_CTRL_R1)!=0;
-        keys[VK_F10]=(d2&PAD_CTRL_L2)!=0;keys[VK_F12]=(d1&PAD_CTRL_START)!=0;
-#ifdef DONUT_SPIDER_DEV_BUILD
-        keys[VK_F12]|=(d1&PAD_CTRL_SELECT)!=0;
-#endif
-        const unsigned axes[]={PAD_BUTTON_OFFSET_ANALOG_LEFT_X,PAD_BUTTON_OFFSET_ANALOG_LEFT_X,
-            PAD_BUTTON_OFFSET_ANALOG_LEFT_Y,PAD_BUTTON_OFFSET_ANALOG_LEFT_Y};
-        const int signs[]={-1,1,-1,1};const int codes[]={VK_LEFT,VK_RIGHT,VK_UP,VK_DOWN};
-        for (unsigned i=0;i<4;++i) {
-            pad->stickHeld[i]=PS3Stick_direction((uint8_t)pad->data.button[axes[i]],signs[i],pad->stickHeld[i]);
-            keys[codes[i]]|=pad->stickHeld[i];
-        }
-    }
-    for (int key=0;key<GML_KEY_COUNT;++key) {
-        if (keys[key] && !pad->previousKeys[key]) RunnerKeyboard_onKeyDown(keyboard,key);
-        if (!keys[key] && pad->previousKeys[key]) RunnerKeyboard_onKeyUp(keyboard,key);
-        pad->previousKeys[key]=keys[key];
+//DELTARUNE HACK
+int RawToGPDelta(int32_t gmlButton) {
+    switch (gmlButton) {
+        case 0: return GP_PADU;
+        case 1: return GP_PADD;
+        case 2: return GP_PADL;
+        case 3: return GP_PADR;
+        case 13: return GP_FACE1;
+        case 12: return GP_FACE2;
+        case 15: return GP_FACE4;
+        case 14: return GP_FACE3;
+        default: return gmlButton;
     }
 }
 
-// ---- Local multiplayer: extra controllers become keyboard keys ----
-// To change a key, only edit the letters in this table.
-// Order: up, left, down, right, confirm, cancel
-static const unsigned char PLAYER_KEYS[2][6]={
-    {'W','A','S','D','I','J'},   // player 2
-    {'T','F','G','H','M','K'},   // player 3
-};
-// ioPadGetData only reports changed samples, so the last good sample per port is kept.
-static padData extraData[7];
-static bool extraValid[7];
-static bool extraPrevKeys[GML_KEY_COUNT];
-static bool extraStickHeld[2][4];
+//UNDERTALE HACK
+int RawToGPUndertale(int32_t gmlButton) {
+    switch (gmlButton) {
+        case 1: return GP_FACE2;
+        case 2: return GP_FACE1;
+        case 3: return GP_FACE3;
+        case 4: return GP_FACE4;
+        default: return gmlButton;
+    }
+}
 
-void PS3Pad_updateExtraPlayers(PS3PadState* pad,RunnerKeyboardState* keyboard) {
-    bool keys[GML_KEY_COUNT]={0};
-    padInfo info={0};
-    bool haveInfo=(ioPadGetInfo(&info)==0);
-    int player=0; // 0 = player 2, 1 = player 3
-    for (int port=0;port<7 && player<2;++port) {
-        bool connected=haveInfo && (info.status[port]&1) && port!=pad->port;
-        if (!connected) {extraValid[port]=false;continue;}
-        padData data={0};
-        if (ioPadGetData((uint32_t)port,&data)==0 && data.len>PAD_BUTTON_OFFSET_DIGITAL2) {
-            if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_X) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_X]=128;
-            if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y]=128;
-            extraData[port]=data;extraValid[port]=true;
-        }
-        if (extraValid[port]) {
-            unsigned d1=extraData[port].button[PAD_BUTTON_OFFSET_DIGITAL1];
-            unsigned d2=extraData[port].button[PAD_BUTTON_OFFSET_DIGITAL2];
-            const unsigned char* k=PLAYER_KEYS[player];
-            keys[k[0]]=(d1&PAD_CTRL_UP)!=0;keys[k[1]]=(d1&PAD_CTRL_LEFT)!=0;
-            keys[k[2]]=(d1&PAD_CTRL_DOWN)!=0;keys[k[3]]=(d1&PAD_CTRL_RIGHT)!=0;
-            keys[k[4]]=(d2&PAD_CTRL_CROSS)!=0;
-            keys[k[5]]=(d2&(PAD_CTRL_CIRCLE|PAD_CTRL_SQUARE))!=0;
-            const unsigned axes[]={PAD_BUTTON_OFFSET_ANALOG_LEFT_X,PAD_BUTTON_OFFSET_ANALOG_LEFT_X,
-                PAD_BUTTON_OFFSET_ANALOG_LEFT_Y,PAD_BUTTON_OFFSET_ANALOG_LEFT_Y};
-            const int signs[]={-1,1,-1,1};const unsigned char codes[]={k[1],k[3],k[0],k[2]};
-            for (unsigned i=0;i<4;++i) {
-                extraStickHeld[player][i]=PS3Stick_direction((uint8_t)extraData[port].button[axes[i]],signs[i],extraStickHeld[player][i]);
-                keys[codes[i]]|=extraStickHeld[player][i];
-            }
-        } else memset(extraStickHeld[player],0,sizeof(extraStickHeld[player]));
-        ++player;
+static int gmlButtonToIndex(int32_t gmlButton) {
+    gmlButton = RawToGPDelta(gmlButton);
+    switch (gmlButton) {
+        case GP_FACE1: return 0;
+        case GP_FACE2: return 1;
+        case GP_FACE3: return 2;
+        case GP_FACE4: return 3;
+        case GP_SHOULDERL: return 4;
+        case GP_SHOULDERR: return 5;
+        case GP_SHOULDERLB: return 6;
+        case GP_SHOULDERRB: return 7;
+        case GP_SELECT: return 8;
+        case GP_START: return 9;
+        case GP_STICKL: return 10;
+        case GP_STICKR: return 11;
+        case GP_PADU: return 12;
+        case GP_PADD: return 13;
+        case GP_PADL: return 14;
+        case GP_PADR: return 15;
+        case GP_HOME: return 16;
+        default: return gmlButton;
     }
-    for (;player<2;++player) memset(extraStickHeld[player],0,sizeof(extraStickHeld[player]));
-    for (int key=0;key<GML_KEY_COUNT;++key) {
-        if (keys[key] && !extraPrevKeys[key]) RunnerKeyboard_onKeyDown(keyboard,key);
-        if (!keys[key] && extraPrevKeys[key]) RunnerKeyboard_onKeyUp(keyboard,key);
-        extraPrevKeys[key]=keys[key];
+}
+
+static int gmlAxisToIndex(int32_t gmlAxis) {
+    switch (gmlAxis) {
+        case GP_AXIS_LH: return 0;
+        case GP_AXIS_LV: return 1;
+        case GP_AXIS_RH: return 2;
+        case GP_AXIS_RV: return 3;
+        default: return gmlAxis;
     }
+}
+
+RunnerGamepadState* RunnerGamepad_create(void) {
+    RunnerGamepadState* gp = (RunnerGamepadState *)safeCalloc(1, sizeof(RunnerGamepadState));
+    for (int i = 0; MAX_GAMEPADS > i; i++) {
+        gp->slots[i].deadzone = 0.15f;
+        gp->slots[i].triggerThreshold = 0.5f;
+    }
+    return gp;
+}
+
+void RunnerGamepad_free(RunnerGamepadState* gp) {
+    free(gp);
+}
+
+void RunnerGamepad_beginFrame(RunnerGamepadState* gp) {
+    for (int i = 0; MAX_GAMEPADS > i; i++) {
+        gp->slots[i].connectedPrev = gp->slots[i].connected;
+        memset(gp->slots[i].buttonPressed,  0, sizeof(gp->slots[i].buttonPressed));
+        memset(gp->slots[i].buttonReleased, 0, sizeof(gp->slots[i].buttonReleased));
+    }
+    gp->connectedCount = 0;
+}
+
+int RunnerGamepad_getDeviceCount(RunnerGamepadState* gp) {
+    return gp->connectedCount;
+}
+
+bool RunnerGamepad_isConnected(RunnerGamepadState* gp, int device) {
+    if (device < 0 || device >= MAX_GAMEPADS) return false;
+    return gp->slots[device].connected;
+}
+
+bool RunnerGamepad_buttonCheck(RunnerGamepadState* gp, int device, int button) {
+    if (device < 0 || device >= MAX_GAMEPADS) return false;
+    if (!gp->slots[device].connected) return false;
+    int idx = gmlButtonToIndex(button);
+    if (idx < 0 || idx >= GP_BUTTON_COUNT) return false;
+    return gp->slots[device].buttonDown[idx];
+}
+
+bool RunnerGamepad_buttonCheckPressed(RunnerGamepadState* gp, int device, int button) {
+    if (device < 0 || device >= MAX_GAMEPADS) return false;
+    if (!gp->slots[device].connected) return false;
+    int idx = gmlButtonToIndex(button);
+    if (idx < 0 || idx >= GP_BUTTON_COUNT) return false;
+    return gp->slots[device].buttonPressed[idx];
+}
+
+bool RunnerGamepad_buttonCheckReleased(RunnerGamepadState* gp, int device, int button) {
+    if (device < 0 || device >= MAX_GAMEPADS) return false;
+    if (!gp->slots[device].connected) return false;
+    int idx = gmlButtonToIndex(button);
+    if (idx < 0 || idx >= GP_BUTTON_COUNT) return false;
+    return gp->slots[device].buttonReleased[idx];
+}
+
+float RunnerGamepad_buttonValue(RunnerGamepadState* gp, int device, int button) {
+    if (device < 0 || device >= MAX_GAMEPADS) return 0.0f;
+    if (!gp->slots[device].connected) return 0.0f;
+    int idx = gmlButtonToIndex(button);
+    if (idx < 0 || idx >= GP_BUTTON_COUNT) return 0.0f;
+    return gp->slots[device].buttonValue[idx];
+}
+
+float RunnerGamepad_axisValue(RunnerGamepadState* gp, int device, int axis) {
+    if (device < 0 || device >= MAX_GAMEPADS) return 0.0f;
+    if (!gp->slots[device].connected) return 0.0f;
+    int idx = gmlAxisToIndex(axis);
+    if (idx < 0 || idx >= GP_AXIS_COUNT) return 0.0f;
+
+    // Handle deadzoning
+    float value = gp->slots[device].axisValue[idx];
+    float deadzone = gp->slots[device].deadzone;
+    if (deadzone > 0.0f) {
+        float magnitude = fabsf(value);
+        if (deadzone > magnitude) return 0.0f;
+        float sign = (value >= 0.0f) ? 1.0f : -1.0f;
+        return (1.0f > deadzone) ? sign * ((magnitude - deadzone) / (1.0f - deadzone)) : sign;
+    }
+    return value;
+}
+
+const char* RunnerGamepad_getDescription(RunnerGamepadState* gp, int device) {
+    if (device < 0 || device >= MAX_GAMEPADS) return "";
+    if (!gp->slots[device].connected) return "";
+    return gp->slots[device].description;
+}
+
+const char* RunnerGamepad_getGuid(RunnerGamepadState* gp, int device) {
+    if (device < 0 || device >= MAX_GAMEPADS) return "device index out of range";
+    if (!gp->slots[device].connected) return "none";
+    const char* g = gp->slots[device].guid;
+    return (g[0] != '\0') ? g : "none";
+}
+
+float RunnerGamepad_getButtonThreshold(RunnerGamepadState* gp, int device) {
+    if (device < 0 || device >= MAX_GAMEPADS) return 0.0f;
+    return gp->slots[device].triggerThreshold;
+}
+
+void RunnerGamepad_setButtonThreshold(RunnerGamepadState* gp, int device, float threshold) {
+    if (device < 0 || device >= MAX_GAMEPADS) return;
+    if (threshold < 0.0f) threshold = 0.0f;
+    if (threshold > 1.0f) threshold = 1.0f;
+    gp->slots[device].triggerThreshold = threshold;
+}
+
+float RunnerGamepad_getAxisDeadzone(RunnerGamepadState* gp, int device) {
+    if (device < 0 || device >= MAX_GAMEPADS) return 0.0f;
+    return gp->slots[device].deadzone;
+}
+
+void RunnerGamepad_setAxisDeadzone(RunnerGamepadState* gp, int device, float deadzone) {
+    if (device < 0 || device >= MAX_GAMEPADS) return;
+    if (deadzone < 0.0f) deadzone = 0.0f;
+    if (deadzone > 1.0f) deadzone = 1.0f;
+    gp->slots[device].deadzone = deadzone;
+}
+
+int RunnerGamepad_getAxisCount(RunnerGamepadState* gp, int device) {
+    if (device < 0 || device >= MAX_GAMEPADS) return 0;
+    if (!gp->slots[device].connected) return 0;
+    return GP_AXIS_COUNT;
+}
+
+int RunnerGamepad_getButtonCount(RunnerGamepadState* gp, int device) {
+    if (device < 0 || device >= MAX_GAMEPADS) return 0;
+    if (!gp->slots[device].connected) return 0;
+    return GP_BUTTON_COUNT;
+}
+
+int RunnerGamepad_getHatCount(RunnerGamepadState* gp, int device) {
+    if (device < 0 || device >= MAX_GAMEPADS) return 0;
+    if (!gp->slots[device].connected) return 0;
+    return 1;
+}
+
+int RunnerGamepad_getHatValue(RunnerGamepadState* gp, int device, int hat) {
+    if (device < 0 || device >= MAX_GAMEPADS) return 0;
+    if (!gp->slots[device].connected) return 0;
+    if (hat != 0) return 0;
+    const GamepadSlot* slot = &gp->slots[device];
+    int mask = 0;
+    if (slot->buttonDown[12]) mask |= 1;
+    if (slot->buttonDown[15]) mask |= 2;
+    if (slot->buttonDown[13]) mask |= 4;
+    if (slot->buttonDown[14]) mask |= 8;
+    return mask;
 }
