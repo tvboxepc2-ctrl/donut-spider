@@ -75,3 +75,56 @@ void PS3Pad_updateKeyboard(PS3PadState* pad,RunnerKeyboardState* keyboard) {
         pad->previousKeys[key]=keys[key];
     }
 }
+
+// ---- Local multiplayer: extra controllers become keyboard keys ----
+// To change a key, only edit the letters in this table.
+// Order: up, left, down, right, confirm, cancel
+static const unsigned char PLAYER_KEYS[2][6]={
+    {'W','A','S','D','I','J'},   // player 2
+    {'T','F','G','H','M','K'},   // player 3
+};
+// ioPadGetData only reports changed samples, so the last good sample per port is kept.
+static padData extraData[7];
+static bool extraValid[7];
+static bool extraPrevKeys[GML_KEY_COUNT];
+static bool extraStickHeld[2][4];
+
+void PS3Pad_updateExtraPlayers(PS3PadState* pad,RunnerKeyboardState* keyboard) {
+    bool keys[GML_KEY_COUNT]={0};
+    padInfo info={0};
+    bool haveInfo=(ioPadGetInfo(&info)==0);
+    int player=0; // 0 = player 2, 1 = player 3
+    for (int port=0;port<7 && player<2;++port) {
+        bool connected=haveInfo && (info.status[port]&1) && port!=pad->port;
+        if (!connected) {extraValid[port]=false;continue;}
+        padData data={0};
+        if (ioPadGetData((uint32_t)port,&data)==0 && data.len>PAD_BUTTON_OFFSET_DIGITAL2) {
+            if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_X) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_X]=128;
+            if (data.len<=PAD_BUTTON_OFFSET_ANALOG_LEFT_Y) data.button[PAD_BUTTON_OFFSET_ANALOG_LEFT_Y]=128;
+            extraData[port]=data;extraValid[port]=true;
+        }
+        if (extraValid[port]) {
+            unsigned d1=extraData[port].button[PAD_BUTTON_OFFSET_DIGITAL1];
+            unsigned d2=extraData[port].button[PAD_BUTTON_OFFSET_DIGITAL2];
+            const unsigned char* k=PLAYER_KEYS[player];
+            keys[k[0]]=(d1&PAD_CTRL_UP)!=0;keys[k[1]]=(d1&PAD_CTRL_LEFT)!=0;
+            keys[k[2]]=(d1&PAD_CTRL_DOWN)!=0;keys[k[3]]=(d1&PAD_CTRL_RIGHT)!=0;
+            keys[k[4]]=(d2&PAD_CTRL_CROSS)!=0;
+            keys[k[5]]=(d2&(PAD_CTRL_CIRCLE|PAD_CTRL_SQUARE))!=0;
+            const unsigned axes[]={PAD_BUTTON_OFFSET_ANALOG_LEFT_X,PAD_BUTTON_OFFSET_ANALOG_LEFT_X,
+                PAD_BUTTON_OFFSET_ANALOG_LEFT_Y,PAD_BUTTON_OFFSET_ANALOG_LEFT_Y};
+            const int signs[]={-1,1,-1,1};const unsigned char codes[]={k[1],k[3],k[0],k[2]};
+            for (unsigned i=0;i<4;++i) {
+                extraStickHeld[player][i]=PS3Stick_direction((uint8_t)extraData[port].button[axes[i]],signs[i],extraStickHeld[player][i]);
+                keys[codes[i]]|=extraStickHeld[player][i];
+            }
+        } else memset(extraStickHeld[player],0,sizeof(extraStickHeld[player]));
+        ++player;
+    }
+    for (;player<2;++player) memset(extraStickHeld[player],0,sizeof(extraStickHeld[player]));
+    for (int key=0;key<GML_KEY_COUNT;++key) {
+        if (keys[key] && !extraPrevKeys[key]) RunnerKeyboard_onKeyDown(keyboard,key);
+        if (!keys[key] && extraPrevKeys[key]) RunnerKeyboard_onKeyUp(keyboard,key);
+        extraPrevKeys[key]=keys[key];
+    }
+}
