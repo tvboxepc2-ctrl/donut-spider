@@ -18,4 +18,8 @@ void PS3Pad_init(PS3PadState* pad);
 void PS3Pad_poll(PS3PadState* pad);
 void PS3Pad_beginGameplay(PS3PadState* pad);
 void PS3Pad_updateKeyboard(PS3PadState* pad,RunnerKeyboardState* keyboard);
+// Extra controllers type the keys of the DELTARUNE Local Multiplayer mod:
+// 1st extra controller = player 2, 2nd extra controller = player 3.
+// The main controller keeps working exactly as before.
+void PS3Pad_updateExtraPlayers(PS3PadState* pad,RunnerKeyboardState* keyboard);
 #endif
