@@ -429,6 +429,7 @@ int main(int argc, char* argv[]) {
 
         PS3Pad_poll(&controller);
         PS3Pad_updateKeyboard(&controller, runner->keyboard);
+        PS3Pad_updateExtraPlayers(&controller, runner->keyboard);
         if (controller.port != lastInputPort || controller.error != lastInputError || controller.valid != lastInputValid) {
             PS3SessionLog_event("INPUT controller port=%d valid=%d error=0x%08X",
                                 controller.port, controller.valid, (unsigned)controller.error);
