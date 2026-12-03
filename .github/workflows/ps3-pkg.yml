@@ -1,0 +1,66 @@
+name: PS3 package (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ps3-pkg:
+    name: Build PS3 ELF and package
+    runs-on: ubuntu-24.04
+    container: scummvm/dockerized-toolchains:ps3
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: >
+          cmake -B build -DPLATFORM=ps3 -DCMAKE_TOOLCHAIN_FILE=cmake/ppu.cmake
+          -DCMAKE_BUILD_TYPE=Release
+          -DDONUT_SPIDER_DEV_BUILD=OFF -DDONUT_SPIDER_FRAME_TRACE=OFF
+          -DDONUT_SPIDER_VERSION=bdev06 "-DDONUT_SPIDER_DISPLAY_NAME=Spider Donut bdev06"
+
+      - name: Build bzip2 for PS3
+        run: |
+          curl -L https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz -o /tmp/bzip2.tar.gz
+          tar -xf /tmp/bzip2.tar.gz -C /tmp
+          make -C /tmp/bzip2-1.0.8 libbz2.a CFLAGS="-mcpu=cell -mtune=cell -maltivec -mhard-float -fmodulo-sched -ffunction-sections -fdata-sections -fomit-frame-pointer -fstrict-aliasing -funroll-loops -ftree-vectorize -Wall -Winline -O2 -g -D_FILE_OFFSET_BITS=64" CC=powerpc64-ps3-elf-gcc AR=powerpc64-ps3-elf-ar RANLIB=powerpc64-ps3-elf-ranlib -j$(nproc)
+          cp /tmp/bzip2-1.0.8/libbz2.a /usr/local/ps3dev/portlibs/ppu/lib/
+          cp /tmp/bzip2-1.0.8/bzlib.h /usr/local/ps3dev/portlibs/ppu/include/
+
+      - name: Build
+        run: cmake --build build -j$(nproc)
+
+      - name: Upload ELF (always)
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-elf
+          path: build/spider-donut.elf
+
+      # The packaging tools are looked up by name; if this container does not
+      # have them, this step fails but the ELF above is still available.
+      - name: Package .pkg
+        continue-on-error: true
+        run: |
+          set -eux
+          export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$PATH"
+          python3 tools/sanitize_binary_paths.py build/spider-donut.elf || true
+          SFO=$(command -v sfo || command -v sfo.py)
+          PKG=$(command -v pkg || command -v pkg.py)
+          command -v make_self_npdrm
+          command -v package_finalize
+          content_id=UP0001-DONSD0001_00-SPIDERDONUTBDEV6
+          mkdir -p stage/USRDIR out
+          cp PKG_TEMPLATE/dev/ICON0.PNG PKG_TEMPLATE/dev/PIC1.PNG stage/
+          make_self_npdrm build/spider-donut.elf stage/USRDIR/EBOOT.BIN "$content_id"
+          "$SFO" --fromxml packaging/bdev06.xml stage/PARAM.SFO
+          "$PKG" --contentid="$content_id" stage out/spider-donut-bdev06.pkg
+          package_finalize out/spider-donut-bdev06.pkg
+
+      - name: Upload PKG
+        uses: actions/upload-artifact@v4
+        with:
+          name: spider-donut-ps3-pkg
+          path: out/spider-donut-bdev06.pkg
+          if-no-files-found: warn
