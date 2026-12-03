@@ -36,7 +36,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: spider-donut-ps3-elf
-          path: build/spider-donut.elf
+          path: build/*.elf
 
       # The packaging tools are looked up by name; if this container does not
       # have them, this step fails but the ELF above is still available.
@@ -45,7 +45,10 @@ jobs:
         run: |
           set -eux
           export PATH="$PS3DEV/bin:$PS3DEV/ppu/bin:$PATH"
-          python3 tools/sanitize_binary_paths.py build/spider-donut.elf || true
+          ELF=$(find build -maxdepth 1 -name '*.elf' | head -n 1)
+          test -n "$ELF"
+          echo "Using ELF: $ELF"
+          python3 tools/sanitize_binary_paths.py "$ELF" || true
           SFO=$(command -v sfo || command -v sfo.py)
           PKG=$(command -v pkg || command -v pkg.py)
           command -v make_self_npdrm
@@ -53,7 +56,7 @@ jobs:
           content_id=UP0001-DONSD0001_00-SPIDERDONUTBDEV6
           mkdir -p stage/USRDIR out
           cp PKG_TEMPLATE/dev/ICON0.PNG PKG_TEMPLATE/dev/PIC1.PNG stage/
-          make_self_npdrm build/spider-donut.elf stage/USRDIR/EBOOT.BIN "$content_id"
+          make_self_npdrm "$ELF" stage/USRDIR/EBOOT.BIN "$content_id"
           "$SFO" --fromxml packaging/bdev06.xml stage/PARAM.SFO
           "$PKG" --contentid="$content_id" stage out/spider-donut-bdev06.pkg
           package_finalize out/spider-donut-bdev06.pkg
